@@ -194,7 +194,9 @@ def build(catalog_path,output,repository,force=False):
   for job in concurrent.futures.as_completed(jobs):listings[jobs[job]].update(job.result())
  run=select_run(listings);run_date=datetime.strptime(run,'%Y%m%d%H').replace(tzinfo=timezone.utc)
  if datetime.now(timezone.utc)-run_date>timedelta(hours=30):raise ValueError('Calcul ICON-EU trop ancien')
- try:current=json.loads(download(f'https://raw.githubusercontent.com/{repository}/data/index.json'))
+ # --repository : « compte/dépôt » GitHub, ou adresse complète de l'index déjà publié (copie du VPS2 pour le pipeline GitLab).
+ current_url=repository if repository.startswith('http') else f'https://raw.githubusercontent.com/{repository}/data/index.json'
+ try:current=json.loads(download(current_url))
  except urllib.error.HTTPError as e:
   if e.code!=404:raise
   current={}

@@ -1,0 +1,92 @@
+stages:
+  - build
+  - publish
+
+variables:
+  # Garde l'environnement Python d'un run a l'autre (sinon GitLab l'efface et tout est reinstalle).
+  GIT_CLEAN_FLAGS: "-ffdx -e .venv"
+  PYTHONUNBUFFERED: "1"
+  DEPOT: "alertes-meteo-group/ICON-EU-7-km"
+  FORCE: "false"
+
+default:
+  tags:
+    - modeles
+  timeout: 120m
+
+# Traduit de .github/workflows/update-icon-eu.yml pour le runner du VPS3.1 (4 dec. 2026) : sur GitHub, le DWD repondait 429
+# (adresses partagees des machines GitHub). GitHub garde 2 passages par jour en secours.
+build:
+  stage: build
+  script:
+    - test -d .venv || (python3.12 -m venv .venv 2>/dev/null || python3 -m venv .venv)
+    - . .venv/bin/activate
+    - python -m pip install --disable-pip-version-check -q -r requirements.txt -r legacy/requirements.txt
+    - python -m unittest discover -s tests -p 'test_*.py'
+    - |
+      # Index deja publie : la copie du VPS2 (celle que lit le site).
+      REPOSITORY="https://data.alertes-meteo.com/modeles/ICON-EU-7-km/index.json"
+      args=()
+      if [ "$FORCE" = 'true' ]; then args+=(--force); fi
+      # Coupures passageres de la source (connexion fermee, 429/5xx, delai depasse) : jusqu'a 3 tentatives.
+      set -o pipefail
+      for attempt in 1 2 3; do
+        if python scripts/update_icon_eu.py --repository "$REPOSITORY" "${args[@]}" 2>&1 | tee tentative.log; then
+          break
+        fi
+        if [ "$attempt" -eq 3 ] || ! grep -qiE 'RemoteDisconnected|Connection(Error|Reset|refused| aborted)|IncompleteRead|ReadTimeout|ConnectTimeout|ChunkedEncodingError|ProtocolError|Max retries exceeded|Temporary failure in name resolution|Name or service not known|SSLError|HTTP ?(Error)?:? ?(429|500|502|503|504)|(429|502|503|504) (Too Many|Bad Gateway|Service Unavailable|Gateway Time|Server)|Server is busy|ECONNRESET|ETIMEDOUT|EAI_AGAIN|fetch failed|socket hang up|timed out|Read timed' tentative.log; then
+          echo "ERREUR : Echec (tentative $attempt)"
+          exit 1
+        fi
+        echo "Erreur reseau passagere (tentative $attempt), nouvelle tentative dans 90 s"
+        sleep 90
+      done
+    - |
+      if [ ! -f build/national/index.json ]; then
+        echo 'Le dernier calcul complet est deja publie.'
+        exit 0
+      fi
+      # Cartes et fichiers du module WordPress (format historique, dossier wp/), comme sur GitHub.
+      python legacy/scripts/update_icon_eu_legacy.py --catalog legacy/config/communes-france.json --output-dir build/national/wp --repository meteofrance66/ICON-EU-7-km --force
+      test -f build/national/wp/maps/manifest.json
+      python - <<'PY'
+      import sys
+      from pathlib import Path
+      sys.path.insert(0, 'scripts')
+      from update_icon_eu import validate_product
+      validate_product(Path('build/national'))
+      PY
+  artifacts:
+    paths:
+      - build/national/
+    expire_in: 2 days
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+    - if: $CI_PIPELINE_SOURCE == "web"
+    - if: $CI_PIPELINE_SOURCE == "api"
+    - if: $CI_PIPELINE_SOURCE == "trigger"
+    - if: $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_MESSAGE =~ /\[run\]/
+
+# Publication : copie locale (VPS3.1 -> VPS2, servie par data.alertes-meteo.com/modeles/) puis branche data GitLab.
+publish-data:
+  stage: publish
+  needs: [build]
+  script:
+    - test -f build/national/index.json || { echo "Rien a publier."; exit 0; }
+    - mkdir -p /opt/modeles-local/${DEPOT##*/} && rsync -a --delete build/national/ /opt/modeles-local/${DEPOT##*/}/ || echo "Copie locale impossible (non bloquant)"
+    - PUB=$(mktemp -d) && cp -a build/national/. "$PUB/" && touch "$PUB/.nojekyll"
+    - cd "$PUB"
+    - git init -q -b data
+    - git config user.name "gitlab-ci[bot]"
+    - git config user.email "gitlab-ci@alertes-meteo-group.invalid"
+    - git add --all
+    - git commit -q -m "Donnees $(date -u +'%Y-%m-%d %H:%M UTC')"
+    - git remote add origin "git@gitlab.com:${DEPOT}.git"
+    - git push -q --force origin data
+    - cd / && rm -rf "$PUB"
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+    - if: $CI_PIPELINE_SOURCE == "web"
+    - if: $CI_PIPELINE_SOURCE == "api"
+    - if: $CI_PIPELINE_SOURCE == "trigger"
+    - if: $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_MESSAGE =~ /\[run\]/
