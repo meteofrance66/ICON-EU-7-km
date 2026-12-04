@@ -11,9 +11,10 @@ class ContractTests(unittest.TestCase):
   self.assertEqual(m.STEPS[78:81],[78,81,84])
   self.assertEqual(m.STEPS[-1],120)
   self.assertEqual(len(m.STEPS),93)
-  self.assertEqual(m.GRID_SIZE,1377*657)
-  self.assertNotIn('clat',m.FIELDS)
-  self.assertEqual(m.STATIC,('hsurf',))
+  # Grille native ICON-EU (données ouvertes v1 du DWD, depuis le 3 déc. 2026) : coordonnées lues dans CLAT/CLON.
+  self.assertEqual(m.GRID_SIZE,768608)
+  self.assertIn('clat',m.FIELDS)
+  self.assertEqual(m.STATIC,('hsurf','clat','clon'))
  def test_exact_arome_columns(self):
   ref=json.loads((ROOT/'tests/reference-schema.json').read_text())
   self.assertEqual(list(m.schema.VALUE_COLUMNS),ref['values'])

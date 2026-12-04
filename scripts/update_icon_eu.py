@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""DWD ICON-EU 7 km (grille régulière) -> contrat départemental AROME v3 (sans cartes dans cette première version)."""
+"""DWD ICON-EU 7 km (grille native icosaédrique, données ouvertes « v1 » du DWD) -> contrat départemental AROME v3."""
 from __future__ import annotations
 import argparse,bz2,concurrent.futures,json,re,tempfile,threading,time,urllib.request,urllib.error
 from collections import defaultdict
@@ -9,13 +9,13 @@ import numpy as np
 from scipy.spatial import cKDTree
 import schema_v3 as schema
 
-BASE='https://opendata.dwd.de/weather/nwp/icon-eu/grib/'
-VERSION='1.0.0'
+# Depuis le 3 déc. 2026 le DWD ne publie plus icon-eu/grib/<hh>/<champ>/*.grib2.bz2 (grille régulière) : arborescence v1,
+# p/<CHAMP>/r/<AAAA-MM-JJTHH:00>/s/PT<HHH>H00M.grib2, fichiers non compressés sur la grille native (768 608 mailles).
+BASE='https://opendata.dwd.de/weather/nwp/v1/m/icon-eu/p/'
+VERSION='2.0.0'
 STEPS=list(range(79))+list(range(81,121,3))
 LEADS=STEPS[-1]+1
-GRID_NI=1377
-GRID_NJ=657
-GRID_SIZE=GRID_NI*GRID_NJ
+GRID_SIZE=768608
 LOCK=threading.Lock()
 # Explicit field identities, level and units checked on official DWD samples.
 FIELDS={
@@ -36,8 +36,10 @@ FIELDS={
  'ps':('sp','Pa','surface',0),
  'pmsl':('prmsl','Pa','meanSea',0),
  'hsurf':('HSURF','m','unknown',0),
+ 'clat':('tlat','Degree N','surface',0),
+ 'clon':('tlon','Degree E','surface',0),
 }
-STATIC=('hsurf',)
+STATIC=('hsurf','clat','clon')
 VARIABLES=tuple(k for k in FIELDS if k not in STATIC)
 UNAVAILABLE=['visibility_km','reflectivity_dbz','graupel_mm','lightning_score','hail_risk_code','convective_precipitation_mm','storm_type_code']
 
@@ -53,14 +55,23 @@ def download(url):
    if attempt==3:raise
    time.sleep(2**attempt)
 
-def available(hour,variable):
- url=f'{BASE}{hour:02d}/{variable}/'
- html=download(url).decode()
- if variable in STATIC:
-  pattern=r'href="(icon-eu_europe_regular-lat-lon_time-invariant_(\d{10})_'+variable.upper()+r'\.grib2\.bz2)"'
-  return {(run,0):url+name for name,run in re.findall(pattern,html)}
- pattern=r'href="(icon-eu_europe_regular-lat-lon_single-level_(\d{10})_(\d{3})_'+variable.upper()+r'\.grib2\.bz2)"'
- return {(run,int(step)):url+name for name,run,step in re.findall(pattern,html)}
+def main_runs(variable,keep=4):
+ """Derniers calculs principaux (00/06/12/18 UTC) publiés pour un champ, au format AAAAMMJJHH."""
+ html=download(f'{BASE}{variable.upper()}/r/').decode()
+ runs=sorted({d.replace('-','')+h for d,h in re.findall(r'href="(\d{4}-\d{2}-\d{2})T(\d{2})(?:%3A|:)00/"',html) if int(h)%6==0})
+ return runs[-keep:]
+
+def available(run,variable):
+ """Échéances publiées d'un calcul pour un champ : {(calcul, échéance) : adresse}."""
+ iso=f'{run[:4]}-{run[4:6]}-{run[6:8]}T{run[8:10]}%3A00'
+ url=f'{BASE}{variable.upper()}/r/{iso}/s/'
+ try:html=download(url).decode()
+ except urllib.error.HTTPError as e:
+  if e.code==404:return {}
+  raise
+ steps={int(h) for h,mn in re.findall(r'href="PT(\d{3})H(\d{2})M\.grib2"',html) if mn=='00'}
+ if variable in STATIC:steps&={0}
+ return {(run,s):f'{url}PT{s:03d}H00M.grib2' for s in steps}
 
 def select_run(listings):
  for run in sorted({r for r,_ in listings['t_2m']},reverse=True):
@@ -76,7 +87,7 @@ def step_hours(value):
 
 def decode(payload,run,step,variable,indices=None):
  from eccodes import codes_new_from_message,codes_get,codes_get_values,codes_get_double_elements,codes_release
- message=bz2.decompress(payload)
+ message=payload if payload[:4]==b'GRIB' else bz2.decompress(payload)
  if message[:4]!=b'GRIB' or message[7]!=2 or int.from_bytes(message[8:16],'big')!=len(message) or message[-4:]!=b'7777':raise ValueError('Message GRIB2 invalide')
  # ecCodes definitions are initialized lazily and are not safe to initialize concurrently.
  with LOCK:
@@ -85,7 +96,7 @@ def decode(payload,run,step,variable,indices=None):
    expected=FIELDS[variable]
    actual=tuple(codes_get(g,k) for k in ('shortName','units','typeOfLevel','level'))
    if actual!=expected:raise ValueError(f'Champ {variable} inattendu : {actual}')
-   if codes_get(g,'gridType')!='regular_ll' or codes_get(g,'Ni')!=GRID_NI or codes_get(g,'Nj')!=GRID_NJ or codes_get(g,'numberOfDataPoints')!=GRID_SIZE:raise ValueError('Grille ICON-EU différente')
+   if codes_get(g,'gridType')!='unstructured_grid' or codes_get(g,'numberOfDataPoints')!=GRID_SIZE:raise ValueError('Grille ICON-EU différente')
    actual_run=f"{int(codes_get(g,'dataDate')):08d}{int(codes_get(g,'dataTime'))//100:02d}"
    if actual_run!=run or step_hours(codes_get(g,'endStep'))!=step:raise ValueError('Mélange de calculs ou échéances')
    start=step_hours(codes_get(g,'startStep'))
@@ -97,16 +108,10 @@ def decode(payload,run,step,variable,indices=None):
    return values,start
   finally:codes_release(g)
 
-def grid_lat_lon(payload):
- """Latitudes et longitudes de la grille régulière ICON-EU, lues dans le message GRIB statique (HSURF), dans l'ordre des valeurs."""
- from eccodes import codes_new_from_message,codes_get,codes_get_array,codes_release
- message=bz2.decompress(payload)
- with LOCK:
-  g=codes_new_from_message(message)
-  try:
-   if codes_get(g,'gridType')!='regular_ll' or codes_get(g,'Ni')!=GRID_NI or codes_get(g,'Nj')!=GRID_NJ:raise ValueError('Grille ICON-EU différente')
-   return np.asarray(codes_get_array(g,'latitudes'),dtype=float),np.asarray(codes_get_array(g,'longitudes'),dtype=float)
-  finally:codes_release(g)
+def grid_lat_lon(payload_lat,payload_lon,run):
+ """Latitudes et longitudes des mailles de la grille native ICON-EU (champs CLAT et CLON, en degrés), dans l'ordre des valeurs."""
+ lat,_=decode(payload_lat,run,0,'clat');lon,_=decode(payload_lon,run,0,'clon')
+ return lat,lon
 
 def xyz(lat,lon):
  lat,lon=np.deg2rad(lat),np.deg2rad(lon)
@@ -190,7 +195,7 @@ def validate_product(root):
 def build(catalog_path,output,repository,force=False):
  listings={v:{} for v in FIELDS}
  with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-  jobs={pool.submit(available,h,v):v for h in (0,6,12,18) for v in FIELDS}
+  jobs={pool.submit(available,r,v):v for r in main_runs('t_2m') for v in FIELDS}
   for job in concurrent.futures.as_completed(jobs):listings[jobs[job]].update(job.result())
  run=select_run(listings);run_date=datetime.strptime(run,'%Y%m%d%H').replace(tzinfo=timezone.utc)
  if datetime.now(timezone.utc)-run_date>timedelta(hours=30):raise ValueError('Calcul ICON-EU trop ancien')
@@ -203,7 +208,7 @@ def build(catalog_path,output,repository,force=False):
  if not force and current.get('model',{}).get('run_time')==schema.iso_utc(run_date) and current['model'].get('pipeline_version')==VERSION:
   print('Calcul déjà publié.',flush=True);return
  print('Calcul ICON-EU sélectionné :',run,flush=True)
- lat,lon=grid_lat_lon(download(listings['hsurf'][run,0]))
+ lat,lon=grid_lat_lon(download(listings['clat'][run,0]),download(listings['clon'][run,0]),run)
  catalog=make_catalog(catalog_path,lat,lon)
  del lat,lon
  altitude,_=decode(download(listings['hsurf'][run,0]),run,0,'hsurf',catalog.model_indexes)
@@ -235,7 +240,7 @@ def build(catalog_path,output,repository,force=False):
   finally:
    for f in handles.values():f.close()
   department_index,total=schema.write_departments(output,temp,catalog,generated)
- index={'schema_version':3,'status':'ok','generated_at':generated,'model':{'name':'ICON-EU 7 km','provider':'DWD','dataset':'ICON-EU grille régulière 0,0625°','domain':'Europe (extraction France métropolitaine et Corse)','resolution_km':7,'forecast_hours_requested':LEADS-1,'run_time':schema.iso_utc(run_date),'pipeline_version':VERSION,'catalog_version':catalog.version,'storm_diagnostics':True,'snow_diagnostics':True,'source_url':BASE,'license':'CC BY 4.0 — DWD'},'coverage':{'label':'France métropolitaine et Corse','communes':catalog.commune_count,'departments':96},'condition_codes':schema.CONDITION_CODES,'diagnostics':{'unavailable':UNAVAILABLE,'native_steps_hours':STEPS,'hourly_interpolated_after':78,'gust_period_hours':periods,'note':'Au-delà de +78 h, champs instantanés interpolés linéairement ; cumuls de pluie et neige répartis uniformément sur trois heures ; rafales uniquement sur les heures couvertes par leur intervalle GRIB ; les heures manquantes restent null. Risques orage et neige indicatifs, pas des vigilances officielles. snow_depth_cm suit le cumul estimé de neige fraîche sans fonte ni tassement, pas une hauteur observée au sol. null signifie indisponible. Cartes non disponibles dans cette version.'},'search':{'provider':'API Découpage administratif','endpoint':'https://geo.api.gouv.fr/communes'},'maps':{'status':'unavailable'},'departments':department_index,'total_department_bytes':total}
+ index={'schema_version':3,'status':'ok','generated_at':generated,'model':{'name':'ICON-EU 7 km','provider':'DWD','dataset':'ICON-EU grille native icosaédrique (~6,5 km)','domain':'Europe (extraction France métropolitaine et Corse)','resolution_km':7,'forecast_hours_requested':LEADS-1,'run_time':schema.iso_utc(run_date),'pipeline_version':VERSION,'catalog_version':catalog.version,'storm_diagnostics':True,'snow_diagnostics':True,'source_url':BASE,'license':'CC BY 4.0 — DWD'},'coverage':{'label':'France métropolitaine et Corse','communes':catalog.commune_count,'departments':96},'condition_codes':schema.CONDITION_CODES,'diagnostics':{'unavailable':UNAVAILABLE,'native_steps_hours':STEPS,'hourly_interpolated_after':78,'gust_period_hours':periods,'note':'Au-delà de +78 h, champs instantanés interpolés linéairement ; cumuls de pluie et neige répartis uniformément sur trois heures ; rafales uniquement sur les heures couvertes par leur intervalle GRIB ; les heures manquantes restent null. Risques orage et neige indicatifs, pas des vigilances officielles. snow_depth_cm suit le cumul estimé de neige fraîche sans fonte ni tassement, pas une hauteur observée au sol. null signifie indisponible. Cartes non disponibles dans cette version.'},'search':{'provider':'API Découpage administratif','endpoint':'https://geo.api.gouv.fr/communes'},'maps':{'status':'unavailable'},'departments':department_index,'total_department_bytes':total}
  (output/'index.json').write_text(json.dumps(index,ensure_ascii=False,separators=(',',':')),encoding='utf-8');validate_product(output)
 
 if __name__=='__main__':

@@ -46,9 +46,9 @@ build:
         echo 'Le dernier calcul complet est deja publie.'
         exit 0
       fi
-      # Cartes et fichiers du module WordPress (format historique, dossier wp/), comme sur GitHub.
-      python legacy/scripts/update_icon_eu_legacy.py --catalog legacy/config/communes-france.json --output-dir build/national/wp --repository meteofrance66/ICON-EU-7-km --force
-      test -f build/national/wp/maps/manifest.json
+      # Cartes et fichiers du module WordPress (format historique, dossier wp/) : FACULTATIF. Le script legacy lit encore
+      # l'ancienne arborescence du DWD (grille reguliere, supprimee le 3 dec. 2026) ; il echoue sans bloquer la publication.
+      python legacy/scripts/update_icon_eu_legacy.py --catalog legacy/config/communes-france.json --output-dir build/national/wp --repository meteofrance66/ICON-EU-7-km --force || { echo "ATTENTION : dossier wp/ (WordPress) non produit"; rm -rf build/national/wp; }
       python - <<'PY'
       import sys
       from pathlib import Path
