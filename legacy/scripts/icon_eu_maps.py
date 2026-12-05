@@ -29,31 +29,22 @@ PRODUCTS = {
 
 
 def _decode(payload: bytes, run: str, step: int):
+    """Champ natif ICON-EU -> ancienne grille régulière 0,0625° (maille la plus proche, module natif)."""
+    import natif
     from eccodes import codes_get, codes_get_values, codes_new_from_message, codes_release
-    handle = codes_new_from_message(bz2.decompress(payload))
+    if payload[:3] == b"BZh":
+        payload = bz2.decompress(payload)
+    handle = codes_new_from_message(payload)
     if handle is None:
         raise ValueError("GRIB ICON-EU vide")
     try:
         actual_run = f"{int(codes_get(handle, 'dataDate')):08d}{int(codes_get(handle, 'dataTime')) // 100:02d}"
         if actual_run != run or int(codes_get(handle, "endStep")) != step:
             raise ValueError("Calcul ou échéance ICON-EU incohérent")
-        ni, nj = int(codes_get(handle, "Ni")), int(codes_get(handle, "Nj"))
-        lon0 = float(codes_get(handle, "longitudeOfFirstGridPointInDegrees"))
-        lat0 = float(codes_get(handle, "latitudeOfFirstGridPointInDegrees"))
-        dx = float(codes_get(handle, "iDirectionIncrementInDegrees"))
-        dy = float(codes_get(handle, "jDirectionIncrementInDegrees"))
-        if int(codes_get(handle, "iScansNegatively")):
-            dx = -dx
-        if not int(codes_get(handle, "jScansPositively")):
-            dy = -dy
-        values = np.asarray(codes_get_values(handle), dtype=float).reshape(nj, ni)
-        lon = ((lon0 + np.arange(ni) * dx + 180) % 360) - 180
-        lat = lat0 + np.arange(nj) * dy
-        order = np.argsort(lon)
-        return lon[order], lat, values[:, order]
+        values = np.asarray(codes_get_values(handle), dtype=float)
+        return natif.REG_LON, natif.REG_LAT, natif.vers_regulier(values)
     finally:
         codes_release(handle)
-
 
 def _draw_boundaries(ax, config_dir: Path):
     import shapefile
